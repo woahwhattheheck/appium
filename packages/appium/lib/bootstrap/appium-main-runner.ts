@@ -40,15 +40,7 @@ export class AppiumMainRunner {
       return undefined as Cmd extends CliCommandServer ? AppiumServer : void;
     }
 
-    const {
-      appiumDriver,
-      pluginConfig,
-      driverConfig: installedDriverConfig,
-      parsedArgs,
-      appiumHome,
-    } = initResult as ServerInitData;
-    const driverConfig = useDrivers ? installedDriverConfig.createServerConfig() : installedDriverConfig;
-    appiumDriver.driverConfig = driverConfig;
+    const {appiumDriver, pluginConfig, driverConfig, parsedArgs, appiumHome} = initResult as ServerInitData;
 
     const pluginClasses = await getActivePlugins(
       pluginConfig,
@@ -59,7 +51,7 @@ export class AppiumMainRunner {
       appiumDriver.pluginClasses.set(pluginClass, name);
     }
 
-    await logStartupInfo(parsedArgs);
+    await logStartupInfo(parsedArgs, appiumDriver.configSchema);
 
     appiumDriver.configureGlobalFeatures();
     // the rules are enforced by the shared app download helper of every driver
@@ -85,7 +77,7 @@ export class AppiumMainRunner {
 
     this.attachSignalHandlers(appiumDriver, server);
 
-    driverConfig.print(driverConfig.activeProgrammaticDriverNames);
+    driverConfig.print([...driverClasses.values()]);
     pluginConfig.print([...pluginClasses.values()]);
 
     return server as Cmd extends CliCommandServer ? AppiumServer : void;

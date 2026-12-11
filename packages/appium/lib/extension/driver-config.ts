@@ -1,13 +1,16 @@
 import {errors} from '@appium/base-driver';
-import type {DriverClass, DriverType, StringRecord} from '@appium/types';
+import type {DriverClass, DriverType, NormalizedAppiumConfig, StringRecord} from '@appium/types';
 import type {ExtManifest, ExtName, ExtRecord} from 'appium/types/index.js';
 
 import {DRIVER_TYPE} from '../constants.js';
 import {log} from '../logger.js';
+import {ArgSpec} from '../schema/arg-spec.js';
+import {appiumSchema, type AppiumSchema} from '../schema/schema.js';
 import {describeEmbeddedDriver, type EmbeddedDriver} from './embedded-driver.js';
 import {ExtensionConfig} from './extension-config.js';
 import {manifestValidator} from './manifest/index.js';
 import type {ExtManifestProblem, Manifest} from './manifest/index.js';
+import {readResolvedDriver} from './resolved-driver.js';
 
 export type MatchedDriver = {
   driver: DriverClass;
@@ -20,6 +23,9 @@ type DriverNameMap = Map<DriverClass, string>;
 export class DriverConfig extends ExtensionConfig<DriverType> {
   private static readonly _instances = new WeakMap<Manifest, DriverConfig>();
   private knownAutomationNames = new Set<string>();
+  /** Drivers added by {@linkcode DriverConfig.addResolvedDriver}; never written to the manifest */
+  private readonly resolvedDrivers = new Map<string, ExtManifest<DriverType>>();
+  private readonly driverNamesByLocation = new Map<string, string>();
   /** Driver classes passed directly to the programmatic Appium API. */
   private readonly embeddedDrivers = new Map<string, EmbeddedDriver>();
   private activeDriverNames?: Set<string>;
@@ -48,12 +54,29 @@ export class DriverConfig extends ExtensionConfig<DriverType> {
     return new DriverConfig(this.manifest);
   }
 
-  /** Active names to pass to hooks when a server uses embedded drivers. */
+  /**
+   * Drivers installed in the manifest, preceded by any drivers added by
+   * {@linkcode DriverConfig.addResolvedDriver}, which replace installed drivers of the same name.
+   * Without such drivers, this is the live map held by the manifest.
+   */
+  override get installedExtensions(): ExtRecord<DriverType> {
+    const installed = super.installedExtensions;
+    if (this.resolvedDrivers.size === 0) {
+      return installed;
+    }
+    const drivers: ExtRecord<DriverType> = Object.fromEntries(this.resolvedDrivers);
+    for (const [driverName, driverData] of Object.entries(installed)) {
+      drivers[driverName] ??= driverData;
+    }
+    return drivers;
+  }
+
+  /** Active names to pass to hooks when a server uses embedded or resolved drivers. */
   get activeProgrammaticDriverNames(): string[] | undefined {
     return this.activeDriverNames && [...this.activeDriverNames];
   }
 
-  /** Returns automation names for installed and embedded drivers, keyed by driver name. */
+  /** Returns automation names for installed, resolved and embedded drivers, keyed by driver name. */
   getAutomationNames(): Record<string, string> {
     const names = Object.fromEntries(
       Object.entries(this.installedExtensions).map(([name, data]) => [name, data.automationName]),
@@ -75,10 +98,82 @@ export class DriverConfig extends ExtensionConfig<DriverType> {
   }
 
   /**
+   * Adds a driver from the location of its package rather than from `APPIUM_HOME`, e.g. a driver
+   * that a package embedding Appium resolved with Node.js module resolution.
+   *
+   * The driver is only kept in memory, and it is preferred over an installed driver with the same
+   * name or `automationName`. Different resolved packages cannot declare the same driver name.
+   *
+   * @param location - Absolute path or `file:` URL of the driver package or of any file in it,
+   * such as its entry point
+   * @returns The name of the driver
+   */
+  async addResolvedDriver(location: string): Promise<ExtName<DriverType>> {
+    const cachedName = this.driverNamesByLocation.get(location);
+    if (cachedName !== undefined) {
+      return cachedName;
+    }
+    const {driverName, manifest} = await readResolvedDriver(location);
+    const {installPath, automationName} = manifest;
+    const previous = this.resolvedDrivers.get(driverName);
+    if (previous && previous.installPath !== installPath) {
+      throw new TypeError(
+        `Resolved driver packages at '${previous.installPath}' and '${installPath}' both use the driver name '${driverName}'`,
+      );
+    }
+    if (!previous && Object.hasOwn(super.installedExtensions, driverName)) {
+      log.info(`The '${driverName}' driver at ${installPath} replaces the installed '${driverName}' driver`);
+    }
+    for (const embedded of this.embeddedDrivers.values()) {
+      if (embedded.driverName === driverName) {
+        this.assertSameAutomationName(driverName, embedded.automationName, automationName);
+      }
+    }
+    this.assertDistinctConfigKeys([...this.resolvedDrivers.keys(), driverName]);
+    this.resolvedDrivers.set(driverName, previous ?? manifest);
+    this.driverNamesByLocation.set(location, driverName);
+    return driverName;
+  }
+
+  /** Builds a schema for this startup without changing the process-wide installed schemas. */
+  async getStartupSchema(): Promise<AppiumSchema> {
+    if (!this.resolvedDrivers.size) {
+      return appiumSchema;
+    }
+    const schema = appiumSchema.forResolvedDrivers(this.resolvedDrivers.keys());
+    for (const [name, manifest] of this.resolvedDrivers) {
+      const root = this.getInstallPath(name);
+      const schemaProblems = await this.getSchemaProblems(manifest, name, {root, schema});
+      if (schemaProblems.length) {
+        throw new Error(`The driver at ${root} cannot be used: ${schemaProblems.map(({err}) => err).join('; ')}`);
+      }
+    }
+    return schema;
+  }
+
+  /** Converts resolved drivers' config-file keys to the same names used by CLI flags and defaults. */
+  normalizeResolvedDriverArgs(config: NormalizedAppiumConfig | undefined, schema: AppiumSchema): void {
+    const driverArgs = config?.server?.driver;
+    for (const name of this.resolvedDrivers.keys()) {
+      const normalizedName = ArgSpec.toNormalizedExtName(name);
+      const args = driverArgs?.[normalizedName];
+      if (args && driverArgs) {
+        driverArgs[normalizedName] = Object.fromEntries(
+          Object.entries(args).map(([key, value]) => [
+            schema.getArgSpec(key, DRIVER_TYPE, normalizedName)?.rawDest ?? key,
+            value,
+          ]),
+        );
+      }
+    }
+  }
+
+  /**
    * Registers an already-imported driver class without mutating extensions.yaml.
    *
    * Uses a static automationName string, or the class name with a trailing Driver
-   * suffix removed. Package metadata is not inferred from the class.
+   * suffix removed. Package metadata is not inferred from the class; use a resolved
+   * package location when its declared automationName differs from the class name.
    */
   addEmbeddedDriver(driver: DriverClass): string {
     const entry = describeEmbeddedDriver(driver);
@@ -103,11 +198,14 @@ export class DriverConfig extends ExtensionConfig<DriverType> {
     requestedNames: string[],
     load: (names: string[], rejectConflictingNames: boolean) => Promise<DriverNameMap>,
   ): Promise<DriverNameMap> {
-    const programmatic = this.embeddedDrivers.size > 0;
+    const programmatic = this.embeddedDrivers.size > 0 || this.resolvedDrivers.size > 0;
     const activeDrivers = await load(
       programmatic ? this.getPreferredDriverNames(requestedNames) : requestedNames,
       programmatic,
     );
+    if (this.resolvedDrivers.size > 0) {
+      this.assertDistinctConfigKeys(activeDrivers.values());
+    }
     this.activeDriverNames = programmatic ? new Set(activeDrivers.values()) : undefined;
     return activeDrivers;
   }
@@ -222,8 +320,18 @@ export class DriverConfig extends ExtensionConfig<DriverType> {
     const drivers = this.installedExtensions;
     const requested = new Set(requestedNames);
     const preferredNames = new Map<string, string>();
-    for (const [driverName, {automationName}] of Object.entries(drivers)) {
+    const selectedPackages = new Map<string, string>();
+    for (const [driverName, {automationName, pkgName}] of Object.entries(drivers)) {
       const automationKey = automationName.toLowerCase();
+      if (requested.has(driverName) && this.resolvedDrivers.has(driverName)) {
+        const previousPackage = selectedPackages.get(automationKey);
+        if (previousPackage !== undefined) {
+          throw new TypeError(
+            `Resolved packages '${previousPackage}' and '${pkgName}' claim automationName '${automationName}'`,
+          );
+        }
+        selectedPackages.set(automationKey, pkgName);
+      }
       if (!this.embeddedDrivers.has(automationKey) && !preferredNames.has(automationKey)) {
         preferredNames.set(automationKey, driverName);
       }
@@ -272,10 +380,22 @@ export class DriverConfig extends ExtensionConfig<DriverType> {
     throw new Error(`Could not find installed driver to support given caps`);
   }
 
+  private assertDistinctConfigKeys(names: Iterable<string>): void {
+    const byKey = new Map<string, string>();
+    for (const name of names) {
+      const key = ArgSpec.toNormalizedExtName(name);
+      const previous = byKey.get(key);
+      if (previous !== undefined && previous !== name) {
+        throw new TypeError(`Drivers '${previous}' and '${name}' share the config key '${key}'`);
+      }
+      byKey.set(key, name);
+    }
+  }
+
   private assertSameAutomationName(driverName: string, existing: string | undefined, incoming: string): void {
     if (existing !== undefined && existing.toLowerCase() !== incoming.toLowerCase()) {
       throw new TypeError(
-        `An embedded driver and an installed driver both use the name '${driverName}' for different automation names`,
+        `An embedded driver and a package driver both use the name '${driverName}' for different automation names`,
       );
     }
   }

@@ -1,3 +1,5 @@
+import path from 'node:path';
+
 import {timing, util} from '@appium/support';
 import type {DriverClass, ExtensionType, PluginClass} from '@appium/types';
 import type {ExtClass} from 'appium/types/index.js';
@@ -104,7 +106,10 @@ export async function getActivePlugins(
 
 /**
  * Loads the selected drivers for server hooks, routes and session matching.
- * Programmatic callers may select imported drivers without installing them in Appium home.
+ *
+ * Besides names of installed drivers, `useDrivers` may contain the absolute path or `file:` URL of a
+ * driver package (or of any file in it), which is then used without being installed in `APPIUM_HOME`.
+ * See {@linkcode DriverConfig.addResolvedDriver}.
  */
 export async function loadActiveDrivers(
   driverConfig: DriverConfig,
@@ -116,6 +121,11 @@ export async function loadActiveDrivers(
     const pairs = await importExtensions('driver', driverConfig, selectedNames, maxParallelImports);
     return mergeDriverPairs([...embeddedPairs, ...(pairs as Array<[DriverClass, string]>)], rejectConflictingNames);
   });
+}
+
+/** Whether a `useDrivers` entry identifies a driver package rather than an installed driver name. */
+export function isDriverLocation(useDriversEntry: string): boolean {
+  return useDriversEntry.startsWith('file:') || path.isAbsolute(useDriversEntry);
 }
 
 /** Resolves selection inputs and registers programmatic drivers before applying precedence. */
@@ -133,7 +143,12 @@ async function resolveDriverEntries(
         embeddedDrivers.push(unwrapEmbeddedDriver(entry));
         continue;
       }
-      filteredDriverNames.push(entry);
+      const driverName = entry;
+      if (isDriverLocation(driverName)) {
+        filteredDriverNames.push(await driverConfig.addResolvedDriver(driverName));
+      } else {
+        filteredDriverNames.push(driverName);
+      }
     }
     for (const driverName of filteredDriverNames) {
       if (!Object.hasOwn(driverConfig.installedExtensions, driverName)) {
@@ -146,6 +161,8 @@ async function resolveDriverEntries(
       }
     }
   }
+  // Resolve package overrides first so embedded identity checks see the final metadata,
+  // independently of the caller's input order.
   const embeddedPairs: Array<[DriverClass, string]> = embeddedDrivers.map((driver) => [
     driver,
     driverConfig.addEmbeddedDriver(driver),

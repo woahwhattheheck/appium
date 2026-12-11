@@ -56,6 +56,8 @@ describe('bootstrap/main-helpers', function () {
       {useDrivers: [], hasProgrammaticDrivers: false},
       {useDrivers: ['installed'], hasProgrammaticDrivers: false},
       {useDrivers: [], hasProgrammaticDrivers: true},
+      {useDrivers: ['/package/resolved-driver'], hasProgrammaticDrivers: true},
+      {useDrivers: ['file:///package/resolved-driver/index.js'], hasProgrammaticDrivers: true},
     ]) {
       it(`should ${hasProgrammaticDrivers ? 'normalize' : 'preserve'} hook arguments for ${JSON.stringify(useDrivers)}`, async function () {
         await finalizeSchema();

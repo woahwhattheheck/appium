@@ -124,7 +124,9 @@ it('should isolate embedded main selections and pass normalized names to real se
         method: 'POST',
         headers: {'content-type': 'application/json'},
         body: JSON.stringify({
-          capabilities: {alwaysMatch: {platformName: 'TestOS', 'appium:automationName': index ? 'First' : 'Second'}},
+          capabilities: {
+            alwaysMatch: {platformName: 'TestOS', 'appium:automationName': index ? 'First' : 'Second'},
+          },
         }),
       });
       assert.equal(unsupported.status, 500);
@@ -157,3 +159,80 @@ it('should reject a programmatic driver module with no driver export', async fun
     /must expose exactly one Appium driver class; found 0/,
   );
 });
+
+it('should validate and default config for resolved package selections without sharing schemas', async function (t) {
+  const root = await tempDir.openDir();
+  t.after(() => fs.rimraf(root));
+  const appiumHome = path.join(root, 'appium-home');
+  await fs.mkdir(appiumHome);
+  const fileDriver = await writeResolvedDriver(root, 'file-driver', {
+    'test-value': {type: 'integer', minimum: 0, default: 2, appiumCliDest: 'numberValue'},
+    'default-only': {type: 'boolean', default: true},
+  });
+  const programmaticDriver = await writeResolvedDriver(root, 'programmatic-driver', {
+    'test-value': {type: 'string', default: 'default'},
+  });
+  const configFile = path.join(root, 'appium.json');
+  const programmaticFile = path.join(root, 'programmatic.json');
+  await fs.writeFile(
+    configFile,
+    JSON.stringify({server: {'use-drivers': [fileDriver], driver: {'path-driver': {'test-value': 3}}}}),
+  );
+  await fs.writeFile(programmaticFile, JSON.stringify({server: {driver: {'path-driver': {'test-value': 'value'}}}}));
+  const startupArgs = {appiumHome, loglevel: 'error', throwInsteadOfExit: true} as const;
+  const [file, programmatic] = await Promise.all([
+    init({...startupArgs, configFile}),
+    init({...startupArgs, configFile: programmaticFile, useDrivers: [programmaticDriver]}),
+  ]);
+  assert.deepEqual(file.parsedArgs.driver?.['path-driver'], {numberValue: 3, defaultOnly: true});
+  assert.deepEqual(programmatic.parsedArgs.driver?.['path-driver'], {testValue: 'value'});
+
+  file.appiumDriver.configureGlobalFeatures();
+  const {error, value} = await file.appiumDriver.createSession({
+    alwaysMatch: {platformName: 'Fake', 'appium:automationName': 'PathDriver', 'appium:newCommandTimeout': 0},
+    firstMatch: [{}],
+  });
+  assert.ifError(error);
+  assert.ok(value);
+  const [sessionId] = value;
+  try {
+    assert.deepEqual(file.appiumDriver.sessions[sessionId].cliArgs, {numberValue: 3});
+  } finally {
+    await file.appiumDriver.deleteSession(sessionId);
+  }
+
+  await assert.rejects(
+    init({...startupArgs, configFile, useDrivers: [programmaticDriver]}),
+    /Errors in config file.*[\s\S]*must be string/,
+  );
+});
+
+async function writeResolvedDriver(
+  root: string,
+  directory: string,
+  properties: Record<string, object>,
+): Promise<string> {
+  const driverRoot = path.join(root, directory);
+  await fs.mkdir(driverRoot);
+  await fs.writeFile(
+    path.join(driverRoot, 'package.json'),
+    JSON.stringify({
+      name: directory,
+      version: '1.0.0',
+      main: 'index.mjs',
+      appium: {
+        driverName: 'PathDriver',
+        automationName: 'PathDriver',
+        platformNames: ['Fake'],
+        mainClass: 'PathDriver',
+        schema: './schema.json',
+      },
+    }),
+  );
+  await fs.writeFile(
+    path.join(driverRoot, 'index.mjs'),
+    `export {BaseDriver as PathDriver} from ${JSON.stringify(import.meta.resolve('@appium/base-driver'))};`,
+  );
+  await fs.writeFile(path.join(driverRoot, 'schema.json'), JSON.stringify({type: 'object', properties}));
+  return driverRoot;
+}
